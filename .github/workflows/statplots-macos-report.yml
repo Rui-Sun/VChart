@@ -1,0 +1,92 @@
+name: Frozen StatPlots macOS report
+on:
+  push:
+    branches: [codex/diagnose-vchart-48038455356]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: macos-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: VisActor/VChart
+          ref: e41b79ff0d68ad6c62c123802029f43f722e2ec5
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+      - name: Capture machine and frozen source
+        run: |
+          mkdir -p "$RUNNER_TEMP/report"
+          { git rev-parse HEAD; sw_vers; uname -m; sysctl hw.memsize hw.logicalcpu hw.model machdep.cpu.brand_string; node -v; which python3; python3 --version; echo "$ImageVersion"; } | tee "$RUNNER_TEMP/report/environment.txt"
+      - name: Install frozen test dependencies
+        run: |
+          brew install pkg-config cairo pango libpng jpeg giflib librsvg
+          node common/scripts/install-run-rush.js install --bypass-policy
+          node packages/vchart/node_modules/@playwright/test/cli.js install chromium
+      - name: Run unchanged release gate and retain full reporter output
+        run: |
+          node --input-type=module <<'NODE'
+          import cp from 'node:child_process';
+          import { syncBuiltinESMExports } from 'node:module';
+          import { mkdtempSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const dest = join(process.env.RUNNER_TEMP, 'report', 'playwright.json');
+          const original = cp.execFileSync;
+          // Capture the real reporter bytes at the parent process boundary, preserving exit status.
+          cp.execFileSync = function(file, args, options) {
+            if (!args?.includes('__tests__/browser/playwright.config.ts') || !args.includes('--reporter=json') || args.includes('--list')) return original.apply(this, arguments);
+            try {
+              const output = original.apply(this, arguments);
+              writeFileSync(dest, output);
+              return output;
+            } catch (error) {
+              if (error.stdout) writeFileSync(dest, error.stdout);
+              throw error;
+            }
+          };
+          syncBuiltinESMExports();
+          const { productGates, verifyProductGates } = await import('./.github/scripts/product-gates.mjs');
+          await verifyProductGates(await productGates(process.cwd(), 'VisActor/VChart'), mkdtempSync(join(process.env.RUNNER_TEMP, 'release-gates-')));
+          NODE
+      - name: Keep failure traces and exact regression list
+        if: always()
+        run: |
+          if test -d .vchart-statplots/test-results; then cp -R .vchart-statplots/test-results "$RUNNER_TEMP/report/results"; fi
+          cd "$RUNNER_TEMP/report"
+          jq -er '[..|objects|select(.ok? == false and .tests? != null)|{file,line,title,results:[.tests[].results[]|{status,duration}]}]' playwright.json > failing.json
+          cat failing.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frozen-statplots-macos
+          path: ${{ runner.temp }}/report
+          retention-days: 14
+          if-no-files-found: error
+      - name: Replay failing locations with original timing and one worker
+        if: failure()
+        run: |
+          cd packages/vchart-statplots
+          node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { spawnSync } from 'node:child_process';
+          import { createRequire } from 'node:module';
+          import { join } from 'node:path';
+          const report = join(process.env.RUNNER_TEMP,'report'), failed = JSON.parse(readFileSync(join(report,'failing.json')));
+          const files = [...new Set(failed.map(({file,line}) => file + ':' + line))].slice(0,12);
+          if (!files.length) process.exit(0);
+          const cli = createRequire(join(process.cwd(),'package.json')).resolve('@playwright/test/cli');
+          const result = spawnSync(process.execPath,[cli,'test','--config','__tests__/browser/playwright.config.ts','--reporter=json',...files],{encoding:'utf8',maxBuffer:32*1024*1024});
+          if (result.error) throw result.error;
+          writeFileSync(join(report,'targeted.json'),result.stdout);
+          process.exitCode = result.status ?? 1;
+          NODE
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: frozen-statplots-targeted
+          path: ${{ runner.temp }}/report/targeted.json
+          retention-days: 14
+          if-no-files-found: ignore
